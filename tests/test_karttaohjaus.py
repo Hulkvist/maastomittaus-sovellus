@@ -177,3 +177,96 @@ def test_ilmakeilaus_ja_sisatila_eivat_kelpaa(syvennys):
     for opt in (sp.WallOptions.for_cloud(syvennys, "als"), sp.WallOptions.for_cloud(syvennys, "stonex", indoor=True)):
         with pytest.raises(ValueError):
             ko.seinat(sp, syvennys, opt, ko.ohjain([[TALO]], ALUE), (E0, N0))
+
+
+# --- Ruuduittainen työkalu (ruututyo.aja ja aliprosessi) karttaohjattuna ---
+
+def _ruututyo():
+    spec = importlib.util.spec_from_file_location("maastomittaus_ruututyo", os.path.join(LISAOSA, "ruututyo.py"))
+    moduuli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(moduuli)
+    return moduuli
+
+
+SIIRTO = 20.0                                   # talo ruudun paikallisissa koordinaateissa kohdassa 20..32
+RUUDUN_ORIGO = (E0 - SIIRTO, N0 - SIIRTO)
+RUUTU, BASE = 80.0, (100.0, 200.0)
+RUUDUN_ALUE = (RUUDUN_ORIGO[0] - 15, RUUDUN_ORIGO[1] - 15, RUUDUN_ORIGO[0] + RUUTU + 15, RUUDUN_ORIGO[1] + RUUTU + 15)
+
+
+def _ruudussa(xyz):
+    return xyz + np.array([SIIRTO, SIIRTO, 0.0])
+
+
+def _avaimet(linjat):
+    return sorted((np.round(s.p0, 6).tolist(), np.round(s.p1, 6).tolist()) for s, _ in linjat)
+
+
+def test_ruudun_ohjain_valitsee_ruudun_rakennukset():
+    kaukana = [[(x + 500, y) for x, y in TALO]]
+    laatikot = ko.rakennusten_laatikot([[TALO], kaukana])
+    ohjain = ko.ruudun_ohjain(laatikot, RUUDUN_ALUE, syvennykset=True)
+    assert len(ohjain["rings"]) == 1 and ohjain["box"] == list(RUUDUN_ALUE) and ohjain["keepRecesses"] is True
+    assert "joinCorners" not in ohjain
+    assert ko.ruudun_ohjain(laatikot, (E0 + 200, N0, E0 + 300, N0 + 100)) is None      # ei rakennuksia
+    reunalla = (E0 + 12, N0 + 8, E0 + 100, N0 + 100)                                   # talon nurkka koskee aluetta
+    assert len(ko.ruudun_ohjain(laatikot, reunalla)["rings"]) == 1
+
+
+def test_ruutu_karttaohjattuna_kuten_yksi_pilvi(syvennys):
+    """Ruudun karttaohjattu tulos on sama kuin työkalun Seinälinjat pistepilvestä (ko.seinat) tulos samalla
+    pilvellä, siirrettynä ruudun paikkaan; suljetun syvennyksen päätelty osa siirtyy mukana."""
+    rt = _ruututyo()
+    xyz = _ruudussa(syvennys)
+    opt = sp.WallOptions.for_cloud(None, "stonex")
+    ohjain = ko.ruudun_ohjain(ko.rakennusten_laatikot([[TALO]]), RUUDUN_ALUE)
+    suora = ko.seinat(sp, xyz.copy(), opt, ohjain, RUUDUN_ORIGO)
+    tulos = rt.aja(xyz.copy(), opt, BASE, RUUTU, {"ohjain": ohjain, "origo": RUUDUN_ORIGO})
+    assert "huom" not in tulos and len(tulos["linjat"]) == len(suora) > 0
+    assert _avaimet(tulos["linjat"]) == sorted((np.round(s.p0 + BASE, 6).tolist(), np.round(s.p1 + BASE, 6).tolist())
+                                              for s in suora)
+    y = BASE[1] + SIIRTO
+    [julkisivu] = [s for s, _ in tulos["linjat"] if abs(s.p0[1] - y) < 0.05 and abs(s.p1[1] - y) < 0.05]
+    palat = ko.palat(sp, [julkisivu])
+    assert [(ko.taso(m, v), round(float(np.linalg.norm(b - a)), 1)) for a, b, m, v in palat] == \
+        [("SEINA", 5.0), ("PAATELTY", 2.0), ("SEINA", 5.0)]
+    xs = sorted(round(float(p[0]), 1) for a, b, _, _ in palat for p in (a, b))
+    assert xs[0] == BASE[0] + SIIRTO and xs[-1] == BASE[0] + SIIRTO + 12          # osat ruudun paikassa
+    assert all(abs(float(p[1]) - y) < 0.05 for a, b, _, _ in palat for p in (a, b))
+    ilman = rt.aja(xyz.copy(), opt, BASE, RUUTU)                                   # ilman karttaa syvennys jää
+    assert any(abs(s.p0[1] - y - 0.6) < 0.05 and abs(s.p1[1] - y - 0.6) < 0.05 for s, _ in ilman["linjat"])
+    assert not any(abs(s.p0[1] - y - 0.6) < 0.05 and abs(s.p1[1] - y - 0.6) < 0.05 for s, _ in tulos["linjat"])
+
+
+def test_ruutu_karttaohjattuna_aliprosessissa(syvennys, tmp_path):
+    rt = _ruututyo()
+    xyz = _ruudussa(syvennys)
+    opt = sp.WallOptions.for_cloud(None, "stonex")
+    kartta = {"ohjain": ko.ruudun_ohjain(ko.rakennusten_laatikot([[TALO]]), RUUDUN_ALUE), "origo": RUUDUN_ORIGO}
+    oma = rt.aja(xyz.copy(), opt, BASE, RUUTU, kartta)
+    tyot = rt.Ruututyot(sys.executable, HAKEMISTO, 1, str(tmp_path))
+    try:
+        tyot.aloita(("a",), xyz, opt, BASE, RUUTU, kartta)
+        [(avain, muu)] = tyot.odota(lambda: False)
+    finally:
+        tyot.lopeta()
+    assert avain == ("a",) and _avaimet(muu["linjat"]) == _avaimet(oma["linjat"])
+    osat = lambda linjat: sorted((ko.taso(m, v), np.round(a, 6).tolist(), np.round(b, 6).tolist())  # noqa: E731
+                                 for s, _ in linjat for a, b, m, v in ko.palat(sp, [s]))
+    assert osat(muu["linjat"]) == osat(oma["linjat"])
+
+
+def test_ruutu_kartta_ei_osu_pilveen(syvennys):
+    rt = _ruututyo()
+    muualla = [[[(x + 900, y + 900) for x, y in TALO]]]
+    alue = (E0 + 890, N0 + 890, E0 + 920, N0 + 920)
+    tulos = rt.aja(_ruudussa(syvennys), sp.WallOptions.for_cloud(None, "stonex"), BASE, RUUTU,
+                   {"ohjain": ko.ohjain(muualla, alue), "origo": RUUDUN_ORIGO})
+    assert tulos["linjat"] == [] and "ei osu" in tulos["huom"]
+
+
+def test_karttaohjattu_ruutu_varaa_enemman_muistia():
+    rt = _ruututyo()
+    assert rt.oletus_rinnakkain(ytimet=8, muisti_gt=24) == 4
+    assert rt.oletus_rinnakkain(ytimet=8, muisti_gt=24, ruutu_gt=rt.KARTTA_MUISTI_GT) == 2
+    assert rt.oletus_rinnakkain(ytimet=8, muisti_gt=16, ruutu_gt=rt.KARTTA_MUISTI_GT) == 1

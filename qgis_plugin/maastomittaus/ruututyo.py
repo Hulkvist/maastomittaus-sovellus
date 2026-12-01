@@ -15,18 +15,54 @@ import tempfile
 import time
 
 MUISTI_GT = 4.0           # ruutu vie huipussaan enintään noin 3–4 Gt (tiheä katu, 65 milj. pistettä)
+KARTTA_MUISTI_GT = 8.0    # karttaohjattu ruutu: pisteet kaksoistarkkuudella ja karttasovittimen otokset
 VARA_GT = 6.0             # QGIS ja ruutua lukeva pääprosessi
 ENINTAAN = 4
 
 
-def aja(xyz, opt, base, koko):
-    """Yhden ruudun linjat (seinat_pilvesta.tile_core) ja maanpinta DXF:n korkeuksiin."""
+def _karttaohjaus():
+    """karttaohjaus.py lisäosan pakettina tai, aliprosessissa ja testeissä, tämän tiedoston vierestä."""
+    try:
+        from . import karttaohjaus
+    except ImportError:
+        kansio = os.path.dirname(os.path.abspath(__file__))
+        if kansio not in sys.path:
+            sys.path.insert(0, kansio)
+        import karttaohjaus
+    return karttaohjaus
+
+
+def aja(xyz, opt, base, koko, kartta=None):
+    """Yhden ruudun linjat (seinat_pilvesta.tile_core) ja maanpinta DXF:n korkeuksiin.
+
+    kartta: None tai {"ohjain": karttaohjaus.ohjain(...), "origo": (e, n)}: seinät haetaan kantakartan
+    ohjaamina (karttaohjaus.seinat) kuten työkalussa Seinälinjat pistepilvestä. origo on ruudun paikallisten
+    koordinaattien origo kartan koordinaatistossa. Jos kartta ei osu ruudun pisteisiin, ruudusta ei tule
+    linjoja ja syy on tuloksen kentässä "huom"."""
+    import numpy as np
     import seinat_pilvesta as sp
 
     t0 = time.time()
-    segs = sp.extract_walls(xyz, opt)
-    return {"linjat": sp.tile_core(segs, base, koko), "maa": sp.Ground(sp.ground_sample(xyz), opt.ground_cell),
-            "pisteita": len(xyz), "aika": time.time() - t0}
+    huom = None
+    if kartta is None:
+        segs = sp.extract_walls(xyz, opt)
+    else:
+        try:
+            segs = _karttaohjaus().seinat(sp, xyz, opt, kartta["ohjain"], kartta["origo"])
+        except ValueError as e:
+            segs, huom = [], str(e)
+    linjat = sp.tile_core(segs, base, koko)
+    siirto = np.asarray(base, float)[:2]
+    for s, _ in linjat:                    # tile_core siirtää päät ja pisteet, ei karttasovittimen osia
+        osat = (s.info or {}).get("mapPieces")
+        if osat is not None:
+            s.info["mapPieces"] = [dict(p, a=np.asarray(p["a"], float)[:2] + siirto,
+                                        b=np.asarray(p["b"], float)[:2] + siirto) for p in osat]
+    tulos = {"linjat": linjat, "maa": sp.Ground(sp.ground_sample(xyz), opt.ground_cell),
+             "pisteita": len(xyz), "aika": time.time() - t0}
+    if huom:
+        tulos["huom"] = huom
+    return tulos
 
 
 def _muisti_gt():
@@ -52,12 +88,12 @@ def _muisti_gt():
         return None
 
 
-def oletus_rinnakkain(ytimet=None, muisti_gt=None):
+def oletus_rinnakkain(ytimet=None, muisti_gt=None, ruutu_gt=MUISTI_GT):
     """Montako ruutua kerrallaan: ytimiä yksi vähemmän (QGIS lukee seuraavaa ruutua), muistia 4 Gt ruudulle
-    6 Gt:n varan jälkeen, enintään 4. 16 Gt:n koneessa 2."""
+    (ruutu_gt; karttaohjattuna KARTTA_MUISTI_GT) 6 Gt:n varan jälkeen, enintään 4. 16 Gt:n koneessa 2."""
     ytimet = ytimet or os.cpu_count() or 1
     muisti_gt = muisti_gt or _muisti_gt()
-    n = ytimet - 1 if muisti_gt is None else min(ytimet - 1, int((muisti_gt - VARA_GT) // MUISTI_GT))
+    n = ytimet - 1 if muisti_gt is None else min(ytimet - 1, int((muisti_gt - VARA_GT) // ruutu_gt))
     return max(1, min(n, ENINTAAN))
 
 
@@ -114,14 +150,14 @@ class Ruututyot:
     def vapaa(self):
         return len(self.kaynnissa) < self.n
 
-    def aloita(self, avain, xyz, opt, base, koko):
+    def aloita(self, avain, xyz, opt, base, koko, kartta=None):
         import numpy as np
 
         self._nro += 1
         polku = os.path.join(self.kansio, f"ruutu_{self._nro}")
         np.save(polku + ".npy", xyz)
         with open(polku + ".pkl", "wb") as f:
-            pickle.dump({"pisteet": polku + ".npy", "opt": opt, "base": base, "koko": koko}, f)
+            pickle.dump({"pisteet": polku + ".npy", "opt": opt, "base": base, "koko": koko, "kartta": kartta}, f)
         with open(polku + ".err", "wb") as virhe:
             p = subprocess.Popen([self.python, os.path.abspath(__file__), self.lib, polku + ".pkl"],
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=virhe,
@@ -180,7 +216,7 @@ if __name__ == "__main__":
             tyo = pickle.load(f)
         pisteet = np.load(tyo["pisteet"])
         os.remove(tyo["pisteet"])                                 # levytila: pisteet ovat nyt muistissa
-        tulos = aja(pisteet, tyo["opt"], tyo["base"], tyo["koko"])
+        tulos = aja(pisteet, tyo["opt"], tyo["base"], tyo["koko"], tyo.get("kartta"))
         del pisteet
         with open(tyo_polku + ".osa", "wb") as f:
             pickle.dump(tulos, f, protocol=pickle.HIGHEST_PROTOCOL)

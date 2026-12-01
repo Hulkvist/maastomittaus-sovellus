@@ -117,6 +117,31 @@ def ohjain(rakennukset, alue, kulmat=False, syvennykset=False):
     return tulos
 
 
+def rakennusten_laatikot(rakennukset):
+    """[(rakennus, (x0, y0, x1, y1))]: rakennuksen kaikkien renkaiden rajat ruutujen valintaa varten."""
+    out = []
+    for rakennus in rakennukset:
+        karjet = [p for rengas in rakennus for p in rengas]
+        if karjet:
+            xs, ys = [float(p[0]) for p in karjet], [float(p[1]) for p in karjet]
+            out.append((rakennus, (min(xs), min(ys), max(xs), max(ys))))
+    return out
+
+
+def ruudun_ohjain(laatikoidut, alue, kulmat=False, syvennykset=False):
+    """Karttaohjain yhdelle ruudulle (alue = ruutu limityksineen) koko alueen rakennuksista
+    (rakennusten_laatikot): mukaan rakennukset, joiden rajat osuvat alueeseen, kuten rajattu WFS-haku.
+    None, jos ruudun kohdalla ei ole rakennuksia."""
+    x0, y0, x1, y1 = (float(v) for v in alue)
+    omat = [r for r, (a0, b0, a1, b1) in laatikoidut if a0 <= x1 and a1 >= x0 and b0 <= y1 and b1 >= y0]
+    if not omat:
+        return None
+    try:
+        return ohjain(omat, alue, kulmat=kulmat, syvennykset=syvennykset)
+    except ValueError:               # vain alle kolmen kärjen renkaita
+        return None
+
+
 def seinat(sp, xyz, opt, ohjain_, origo, historia=None, map_walls=None):
     """Seinälinjat kantakartan ohjaamina: [sp.Segment] paikallisissa koordinaateissa (kuten
     sp.extract_walls). origo = (e0, n0): kartan koordinaatti = paikallinen + origo.
