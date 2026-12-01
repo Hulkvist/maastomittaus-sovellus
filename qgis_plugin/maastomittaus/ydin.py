@@ -315,11 +315,13 @@ def lue_las_xyz(polku):
     return xyz_int * np.array(skaala) + np.array(siirto)
 
 
-def lue_las_paikallinen(polku, osa=5_000_000, luokat=False):
+def lue_las_paikallinen(polku, osa=5_000_000, luokat=False, tarkka=False):
     """Pakkaamattoman LAS-tiedoston pisteet paikallisina float32-koordinaatteina (n x 3) ja siirto
     (e0, n0, 0): kartan koordinaatti = paikallinen + siirto. Puolet vähemmän muistia kuin lue_las_xyz,
     ja luku paloittain, joten iso pilvi (Stonex, kymmeniä miljoonia pisteitä) mahtuu muistiin.
-    luokat=True: lisäksi pisteiden luokat (uint8; ilmakeilauksen katot erottavat seinät aidoista)."""
+    luokat=True: lisäksi pisteiden luokat (uint8; ilmakeilauksen katot erottavat seinät aidoista).
+    tarkka=True: float64 kuten Pointless (karttaohjaus: samalla pilvellä float32 antoi Liisankadulla 49 viivaa,
+    float64 samat 41 kuin Pointless)."""
     import numpy as np
 
     with open(polku, "rb") as f:
@@ -343,7 +345,7 @@ def lue_las_paikallinen(polku, osa=5_000_000, luokat=False):
     tietue = np.dtype({"names": ["xyz", "luokka"], "formats": [("<i4", (3,)), "u1"],
                        "offsets": [0, luokan_kohta], "itemsize": pituus})
     data = np.memmap(polku, dtype=tietue, mode="r", offset=alku, shape=(maara,))
-    xyz = np.empty((maara, 3), dtype=np.float32)
+    xyz = np.empty((maara, 3), dtype=np.float64 if tarkka else np.float32)
     luokka = np.empty(maara, dtype=np.uint8) if luokat else None
     for i in range(0, maara, osa):
         xyz[i:i + osa] = data["xyz"][i:i + osa] * skaala + (siirto - origo)

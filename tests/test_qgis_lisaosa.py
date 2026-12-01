@@ -380,6 +380,10 @@ def test_lue_las_xyz_ja_las_alue(tmp_path):
     paikallinen, origo = ydin.lue_las_paikallinen(polku, osa=2)
     assert paikallinen.dtype == np.float32 and tuple(origo) == (E0 - 3.0, N0, 0.0)
     assert np.allclose(paikallinen + origo, xyz, atol=1e-5)
+    # Karttaohjaus lukee kaksoistarkkuudella kuten Pointless
+    tarkka, origo64 = ydin.lue_las_paikallinen(polku, osa=2, tarkka=True)
+    assert tarkka.dtype == np.float64 and tuple(origo64) == tuple(origo)
+    assert np.abs(tarkka + origo - xyz).max() < 1e-8
     # Luokat (pistemuoto 0: tavun 15 viisi alinta bittiä; ylimmät bitit ovat liputuksia)
     _kirjoita_las(polku, xyz, luokat=[6, 2 | 0x20, 1])
     _, _, luokka = ydin.lue_las_paikallinen(polku, osa=2, luokat=True)

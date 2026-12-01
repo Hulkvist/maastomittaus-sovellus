@@ -57,6 +57,29 @@ def on_helsingissa(alue, transform_context):
     return x0 <= p.x() <= x1 and y0 <= p.y() <= y1
 
 
+def hae_helsinki_geojson(alue):
+    """Helsingin kantakartan rakennukset alueelta (EPSG:3879) samalla GeoJSON-pyynnöllä kuin Pointless
+    (karttaohjaus.helsinki_wfs_url), joten karttaohjaus saa samat renkaat kuin sovellus. Ei tila-suodatusta."""
+    from qgis.core import QgsBlockingNetworkRequest
+    from qgis.PyQt.QtCore import QUrl
+    from qgis.PyQt.QtNetwork import QNetworkRequest
+
+    from . import karttaohjaus as ko   # vain lisäosassa (Processing-skriptiversiossa ei karttaohjausta)
+
+    rakennukset, alku = [], 0
+    for _ in range(ko.WFS_SIVUJA):
+        pyynto = QgsBlockingNetworkRequest()
+        if pyynto.get(QNetworkRequest(QUrl(ko.helsinki_wfs_url(alue, alku))), True) != \
+                QgsBlockingNetworkRequest.ErrorCode.NoError:
+            raise RuntimeError(f"Helsingin kantakartan WFS-palveluun ei saatu yhteyttä ({pyynto.errorMessage()})")
+        osat, palautettu, osumia = ko.geojson_rakennukset(bytes(pyynto.reply().content()))
+        rakennukset += osat
+        alku += palautettu
+        if palautettu < ko.WFS_SIVU or (osumia is not None and alku >= osumia):
+            return rakennukset
+    raise RuntimeError(f"Alueella on yli {ko.WFS_SIVU * ko.WFS_SIVUJA} rakennusta: rajaa pienempi alue.")
+
+
 def hae_helsinki(alue, transform_context):
     """Helsingin kantakartan voimassa olevat rakennukset alueelta (WFS, QGIS:n oma yhteys)."""
     uri = (f"url='{HELSINKI_WFS_URL}' typename='{HELSINKI_RAKENNUKSET_LAYER}' version='2.0.0' "

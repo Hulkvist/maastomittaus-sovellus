@@ -15,6 +15,8 @@ from qgis.core import (QgsCoordinateReferenceSystem, QgsCoordinateTransform, Qgs
                        QgsProcessingParameterFeatureSource, QgsProcessingParameterFile,
                        QgsProcessingParameterFileDestination, QgsProcessingParameterString, QgsRectangle, Qgis)
 
+from . import kantakartta as kk
+from . import karttaohjaus as ko
 from . import ydin
 from .seinalinja_algoritmi import GK25, LUKU, SEINA3DKENTAT, TEKSTI, _cm, _kentat, lisaa_seinapalat
 from .tyylit import SEINAN_KORKEUS_M, aseta_tyylit
@@ -41,6 +43,10 @@ class SeinatPilvestaAlgoritmi(QgsProcessingAlgorithm):
     LAAJUUS = "LAAJUUS"
     PROFIILI = "PROFIILI"
     SISATILA = "SISATILA"
+    KARTTA = "KARTTA"
+    RAKENNUKSET = "RAKENNUKSET"
+    SYVENNYKSET = "SYVENNYKSET"
+    KULMAT = "KULMAT"
     LUOKAT = "LUOKAT"
     PISTEPILVI = "PISTEPILVI"
     VARITYS = "VARITYS"
@@ -78,6 +84,10 @@ class SeinatPilvestaAlgoritmi(QgsProcessingAlgorithm):
                 "desimetriluokkaa (kantakarttaa vastaan mediaani noin 8 cm): luonnos tai kantakartan tarkistus, "
                 "ei mittaus. Katon rakenteet (IV-konehuoneet) erottaa kentästä korkeus_ala_m (alin seinäpiste "
                 "paikallisesta alimmasta, esim. yli 4 m).\n\n"
+                "Ohjaa kantakartalla: seinät haetaan kantakartan rakennusten reunoilta samoilla säännöillä kuin "
+                "Pointless-sovelluksessa. Oviaukot ja syvennykset suljetaan julkisivun linjaan (taso PAATELTY), "
+                "ellei Säilytä syvennykset ole valittuna. Rakennukset valitulta tasolta tai Helsingin WFS:stä. "
+                "Vain maasta keilattu ulkojulkisivu.\n\n"
                 "Tulokset: Seinälinjat pistepilvestä (taso SEINA = varma, EPAVARMA = lyhyt tai vino, "
                 "PAATELTY = ääriviivan liitos ilman pisteitä; kentät sokkeli_cm = sokkelin ero julkisivuun, "
                 "+ = ulompana, korkeus_ala/yla_m = julkisivun korkeus maasta, kohina_cm, kallistus_cm_m), "
@@ -99,6 +109,16 @@ class SeinatPilvestaAlgoritmi(QgsProcessingAlgorithm):
             self.PROFIILI, "Laite", options=[n for n, _ in PROFIILIT], defaultValue=0))
         self.addParameter(QgsProcessingParameterBoolean(
             self.SISATILA, "Sisätila (yksi lattiataso maanpinnan sijaan)", defaultValue=False))
+        self.addParameter(QgsProcessingParameterBoolean(
+            self.KARTTA, "Ohjaa kantakartalla", defaultValue=False))
+        self.addParameter(QgsProcessingParameterFeatureSource(
+            self.RAKENNUKSET, "Kantakartan rakennukset (tyhjä = Helsingin WFS)",
+            [QgsProcessing.SourceType.TypeVectorPolygon], optional=True))
+        self.addParameter(QgsProcessingParameterBoolean(
+            self.SYVENNYKSET, "Säilytä syvennykset", defaultValue=False))
+        kulmat = QgsProcessingParameterBoolean(self.KULMAT, "Yhdistä pilven tukemat kulmat", defaultValue=False)
+        kulmat.setFlags(kulmat.flags() | Qgis.ProcessingParameterFlag.Advanced)
+        self.addParameter(kulmat)
         self.addParameter(QgsProcessingParameterString(
             self.LUOKAT, "Seinät 3D: poikkeaman luokkarajat (cm, välilyönnein, esim. 3 5 15)",
             defaultValue=ydin.LUOKKARAJAT_OLETUS, optional=True))
@@ -151,16 +171,42 @@ class SeinatPilvestaAlgoritmi(QgsProcessingAlgorithm):
                                  "muistia. Rajaa tarvittaessa talot kartalta.")
         return QgsGeometry.fromRect(QgsRectangle(x0 - 1, y0 - 1, x1 + 1, y1 + 1))
 
-    def _lue(self, polku, alue, koord, context, feedback):
-        """Pistepilvi alueelta: (paikalliset float32-koordinaatit n x 3, siirto (e0, n0, 0) ETRS-GK25:een,
-        pisteiden luokat)."""
+    def _kantakartta(self, parameters, context, feedback, alue):
+        """Karttaohjain (karttaohjaus.ohjain) rajausalueen rakennuksista tai None, jos ohjaus on pois."""
+        if not self.parameterAsBoolean(parameters, self.KARTTA, context):
+            return None
+        r = alue.boundingBox()
+        laatikko = (r.xMinimum(), r.yMinimum(), r.xMaximum(), r.yMaximum())
+        lahde = self.parameterAsSource(parameters, self.RAKENNUKSET, context)
+        try:
+            if lahde is not None:
+                rakennukset, kuvaus = kk.rakennukset_tasosta(lahde, laatikko, context), "rakennustasolta"
+            elif kk.on_helsingissa(laatikko, context.transformContext()):
+                feedback.pushInfo("Haetaan Helsingin kantakartan rakennukset...")
+                rakennukset, kuvaus = kk.hae_helsinki_geojson(laatikko), "Helsingin WFS:stä"
+            else:
+                raise QgsProcessingException("Kohde ei ole Helsingissä: valitse kantakartan rakennustaso.")
+            ohjain = ko.ohjain(rakennukset, laatikko, kulmat=self.parameterAsBoolean(parameters, self.KULMAT, context),
+                               syvennykset=self.parameterAsBoolean(parameters, self.SYVENNYKSET, context))
+        except QgsProcessingException:
+            raise
+        except Exception as e:
+            raise QgsProcessingException(f"Kantakarttaa ei saatu: {e}")
+        feedback.pushInfo(f"Karttaohjaus: {len(rakennukset)} rakennusta {kuvaus}, syvennykset "
+                          f"{'säilytetään' if 'keepRecesses' in ohjain else 'suljetaan'} "
+                          f"(map_walls.py {ko.tiiviste()[:12]}).")
+        return ohjain
+
+    def _lue(self, polku, alue, koord, context, feedback, tarkka=False):
+        """Pistepilvi alueelta: (paikalliset float32-koordinaatit n x 3, tarkka: float64, siirto (e0, n0, 0)
+        ETRS-GK25:een, pisteiden luokat)."""
         feedback.pushInfo(f"Luetaan pistepilvi {os.path.basename(polku)} (pdal:clip)...")
         rajaus = rajaa_pilvi(polku, alue, koord, "seinat_pistepilvi", context, feedback)
         if rajaus is None:
             return None, None, None
         luettava, rajattu = rajaus
         try:
-            xyz, origo, luokka = ydin.lue_las_paikallinen(luettava, luokat=True)
+            xyz, origo, luokka = ydin.lue_las_paikallinen(luettava, luokat=True, tarkka=tarkka)
         except Exception as e:
             raise QgsProcessingException(f"Pistepilveä ei voitu lukea: {e}")
         finally:
@@ -192,7 +238,8 @@ class SeinatPilvestaAlgoritmi(QgsProcessingAlgorithm):
             raise QgsProcessingException(f"Pistepilven koordinaatisto EPSG:{koord['epsg']} ei ole QGIS:n tuntema.")
         feedback.pushInfo(f"Pistepilven koordinaatisto: {koord['selitys']}.")
         alue = self._alue(parameters, context, feedback, polku, koord)
-        xyz, origo, luokka = self._lue(polku, alue, koord, context, feedback)
+        ohjain = self._kantakartta(parameters, context, feedback, alue)
+        xyz, origo, luokka = self._lue(polku, alue, koord, context, feedback, tarkka=ohjain is not None)
         if xyz is None or feedback.isCanceled():
             return {}
         if len(xyz) < 1000:
@@ -220,7 +267,13 @@ class SeinatPilvestaAlgoritmi(QgsProcessingAlgorithm):
         feedback.setProgress(10)
         feedback.pushInfo("Tunnistetaan seinät (iso pilvi: muutama minuutti)...")
         alku = time.time()
-        segs = sp.extract_walls(xyz, opt)
+        if ohjain is None:
+            segs = sp.extract_walls(xyz, opt)
+        else:
+            try:
+                segs = ko.seinat(sp, xyz, opt, ohjain, origo)
+            except ValueError as e:   # ALS, sisätila tai kartta ei osu pilveen
+                raise QgsProcessingException(str(e))
         if feedback.isCanceled():
             return {}
         feedback.pushInfo(f"{len(segs)} seinälinjaa, yhteensä {sum(s.length for s in segs):.1f} m "
@@ -260,8 +313,8 @@ class SeinatPilvestaAlgoritmi(QgsProcessingAlgorithm):
                 f.setGeometry(kaari_geometria(s, e0, n0))
                 f.setAttributes(["SEINA", round(s.length, 3), f"Seinä {k}"] + [None] * 7)
                 seinat.addFeature(f, QgsFeatureSink.Flag.FastInsert)
-            for a, b, mitattu, varma in sp.measured_pieces([s]):
-                taso = "PAATELTY" if not mitattu else "SEINA" if varma else "EPAVARMA"
+            for a, b, mitattu, varma in ko.palat(sp, [s]):
+                taso = ko.taso(mitattu, varma)
                 f = QgsFeature(SEINAKENTAT)
                 f.setGeometry(QgsGeometry.fromPolylineXY([QgsPointXY(a[0] + e0, a[1] + n0),
                                                           QgsPointXY(b[0] + e0, b[1] + n0)]))
@@ -360,9 +413,10 @@ def _yhteenveto(segs, tarkistus):
 
 def _dxf_viivat(segs, maa, e0, n0):
     """DXF:n murtoviivat [(layer, [(x, y, z)], suljettu)] kuten lidarpipen DXF: mitatut osat SEINA /
-    EPAVARMA, päätellyt PAATELTY; z = maanpinta kärjen kohdalla + 1 m (julkisivun korkeus noin)."""
+    EPAVARMA, päätellyt PAATELTY (karttaohjauksessa myös suljetut aukot); z = maanpinta kärjen kohdalla + 1 m
+    (julkisivun korkeus noin)."""
     import numpy as np
-    palat = sp.measured_pieces(segs)
+    palat = ko.palat(sp, segs)
     out = []
     for taso, ryhma in (("SEINA", [p for p in palat if p[2] and p[3]]),
                         ("EPAVARMA", [p for p in palat if p[2] and not p[3]]),
