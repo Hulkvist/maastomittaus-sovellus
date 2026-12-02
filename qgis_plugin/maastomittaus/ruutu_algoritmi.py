@@ -128,7 +128,8 @@ class SeinatRuuduittainAlgoritmi(QgsProcessingAlgorithm):
                 "työkalussa Seinälinjat pistepilvestä ja Pointless-sovelluksessa. Oviaukot ja syvennykset "
                 "suljetaan julkisivun linjaan (taso PAATELTY), ellei Säilytä syvennykset ole valittuna. "
                 "Rakennukset valitulta tasolta tai Helsingin WFS:stä, haetaan kerran koko alueelle. Ruudusta, "
-                "jonka kohdalla ei ole rakennuksia, ei tule linjoja. Ei ilmakeilaukselle. Pisteet luetaan "
+                "jonka kohdalla ei ole rakennuksia, ei tule linjoja. Ei ilmakeilaukselle: ruutu, jossa on vain "
+                "ilmakeilausta, ohitetaan (Laite 'Automaattinen'). Pisteet luetaan "
                 "kaksoistarkkuudella: ruutu vie noin kaksi kertaa enemmän muistia, ja ruutuja lasketaan "
                 "rinnakkain vähemmän.\n\n"
                 "Muisti: tiheä katu 150 m ruudussa vie noin 2–4 Gt. Ruutuja lasketaan rinnakkain erillisissä "
@@ -239,6 +240,7 @@ class SeinatRuuduittainAlgoritmi(QgsProcessingAlgorithm):
                 feedback.pushWarning(f"Ruutu {k + 1}/{len(ruudut)}: {tulos['huom']}")
 
         opt = None
+        ilman_maakeilausta = []
         for k, (i, j, re, rn) in enumerate(ruudut):
             if feedback.isCanceled():
                 return False
@@ -279,11 +281,17 @@ class SeinatRuuduittainAlgoritmi(QgsProcessingAlgorithm):
             if opt is None:
                 if profiili == "auto":
                     otsikosta = sp.las_profile(polku)
-                    profiili = otsikosta or sp.guess_profile(xyz)
+                    arvio = otsikosta or sp.guess_profile(xyz)
+                    if kartta is not None and arvio == "als":
+                        # Yhdistetty ilma- ja maakeilaus: ruutu, jossa on vain ilmakeilausta, ei saa kaataa
+                        # koko ajoa. Laite päätellään ensimmäisestä ruudusta, jossa on maakeilausta.
+                        ilman_maakeilausta.append(k + 1)
+                        feedback.pushWarning(f"Ruutu {k + 1}/{len(ruudut)}: vain ilmakeilausta (pistetiheydestä), "
+                                             "ohitetaan: karttaohjaus tarvitsee maasta keilatun julkisivun. "
+                                             "Jos ruudussa on maakeilausta, valitse Laite käsin.")
+                        continue
+                    profiili = arvio
                     feedback.pushInfo(f"Laite: {profiili} ({'LAS-otsikosta' if otsikosta else 'pistetiheydestä'}).")
-                if kartta is not None and profiili == "als":
-                    raise QgsProcessingException("Karttaohjaus tarvitsee maasta keilatun ulkojulkisivun: ei "
-                                                 "ilmakeilaukselle. Poista valinta Ohjaa kantakartalla.")
                 opt = sp.WallOptions.for_cloud(None, profiili)
             if profiili == "als":
                 seina = luokka == ALS_SEINALUOKKA       # ilmakeilauksesta vain seinäluokka (jos on)
@@ -311,6 +319,9 @@ class SeinatRuuduittainAlgoritmi(QgsProcessingAlgorithm):
                 return False
             for v in valmiit:
                 valmis(*v)
+        if ilman_maakeilausta:
+            feedback.pushWarning(f"{len(ilman_maakeilausta)} ruutua ohitettiin, koska niissä oli vain ilmakeilausta: "
+                                 + ", ".join(map(str, ilman_maakeilausta)) + ".")
         return True
 
     def _aja(self, parameters, context, feedback):
