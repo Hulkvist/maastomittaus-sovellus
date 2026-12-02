@@ -91,6 +91,16 @@ def test_helsingin_rakennukset_geojsonina_kuten_pointless():
     rakennukset, palautettu, osumia = ko.geojson_rakennukset(json.dumps(sivu).encode())
     assert (palautettu, osumia) == (3, 3)
     assert rakennukset == [[[tuple(p) for p in ulko], [tuple(p) for p in reika]], [[tuple(p) for p in ulko]]]
+    # tunnisteet (kantakarttavertailun kk_rakennus): ominaisuus id, muuten kohteen id ilman tason nimeä
+    sivu["features"][0]["properties"] = {"id": 744152, "vtj_prt": "102833148A"}
+    sivu["features"][1]["id"] = "Rakennukset_alue.99"
+    tunnisteet = []
+    assert ko.geojson_rakennukset(json.dumps(sivu).encode(), tunnisteet)[0] == rakennukset
+    assert tunnisteet == ["744152", "99"]
+    del sivu["features"][1]["id"]
+    tunnisteet = []
+    ko.geojson_rakennukset(json.dumps(sivu).encode(), tunnisteet)
+    assert tunnisteet == ["744152", None]
     with pytest.raises(ValueError):
         ko.geojson_rakennukset(b'{"virhe": 1}')
 
@@ -254,6 +264,37 @@ def test_ruutu_karttaohjattuna_aliprosessissa(syvennys, tmp_path):
     osat = lambda linjat: sorted((ko.taso(m, v), np.round(a, 6).tolist(), np.round(b, 6).tolist())  # noqa: E731
                                  for s, _ in linjat for a, b, m, v in ko.palat(sp, [s]))
     assert osat(muu["linjat"]) == osat(oma["linjat"])
+    # julkisivun tarkistus ja moottorin ulkopuoli (linjakentat) kulkevat aliprosessista samoina
+    tiedot = lambda linjat: sorted((np.round(s.p0, 6).tolist(), np.nan_to_num(s.info["julkisivu"], nan=9).round(9).tolist(),  # noqa: E731
+                                    s.info.get("julkisivu_ulos"), s.info.get("ulos_info")) for s, _ in linjat)
+    assert tiedot(muu["linjat"]) == tiedot(oma["linjat"])
+
+
+def test_ruudun_julkisivun_tarkistus(syvennys, monkeypatch):
+    """Ruudun linjoille julkisivun tarkistus (linjakentat) ruudun omissa koordinaateissa: rivit samat kuin
+    yhden pilven työkalussa samalle linjalle, ja moottorin ulkopuoli on kirjattu lopullisille linjoille."""
+    spec = importlib.util.spec_from_file_location("linjakentat", os.path.join(LISAOSA, "linjakentat.py"))
+    lk = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lk)
+    rt = _ruututyo()
+    rlk = rt._moduuli("linjakentat")
+    merkityt = []
+    alkup = rlk._Kirjaus.merkitse
+    monkeypatch.setattr(rlk._Kirjaus, "merkitse", lambda self, segs: (merkityt.append(list(segs)), alkup(self, segs)))
+    xyz = _ruudussa(syvennys)
+    opt = sp.WallOptions.for_cloud(None, "stonex")
+    ohjain = ko.ruudun_ohjain(ko.rakennusten_laatikot([[TALO]]), RUUDUN_ALUE)
+    for kartta in (None, {"ohjain": ohjain, "origo": RUUDUN_ORIGO}):
+        tulos = rt.aja(xyz.copy(), opt, BASE, RUUTU, kartta)
+        suora = ko.seinat(sp, xyz.copy(), opt, ohjain, RUUDUN_ORIGO) if kartta else sp.extract_walls(xyz.copy(), opt)
+        rivit = sp.facade_check(xyz, suora, opt)
+        odotus = {tuple(np.round(np.r_[s.p0, s.p1] + np.r_[BASE, BASE], 6)): r for s, r in zip(suora, rivit)}
+        assert tulos["linjat"]
+        for s, _ in tulos["linjat"]:
+            r = odotus[tuple(np.round(np.r_[s.p0, s.p1], 6))]
+            assert np.allclose(np.abs(s.info["julkisivu"]), np.abs(r), equal_nan=True)
+            assert "julkisivu_ulos" in s.info and lk.ULOS in s.info
+        assert {id(s) for s, _ in tulos["linjat"]} <= {id(s) for s in merkityt[-1]}
 
 
 def test_ruutu_kartta_ei_osu_pilveen(syvennys):

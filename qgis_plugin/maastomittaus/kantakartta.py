@@ -21,12 +21,30 @@ def _renkaat(geometria):
     return [[[(p.x(), p.y()) for p in rengas] for rengas in osa] for osa in osat if osa]
 
 
-def _rakennukset(lahde, lahde_crs, alue, transform_context, voimassa_kentta=None):
+TUNNISTEKENTAT = ("id", "vtj_prt", "rakennustunnus", "prt", "ratu", "fid", "gid", "objectid")
+
+
+def _tunnistekentta(kentat):
+    """Rakennustason tunnistekenttä (TUNNISTEKENTAT-järjestyksessä, kirjainkoosta riippumatta) tai None."""
+    nimet = {kentat.at(i).name().lower(): kentat.at(i).name() for i in range(kentat.count())}
+    return next((nimet[n] for n in TUNNISTEKENTAT if n in nimet), None)
+
+
+def _arvo_tekstina(arvo):
+    if arvo is None or str(arvo) in ("", "NULL"):
+        return None
+    if isinstance(arvo, float) and arvo.is_integer():
+        arvo = int(arvo)
+    return str(arvo)
+
+
+def _rakennukset(lahde, lahde_crs, alue, transform_context, voimassa_kentta=None, tunnisteet=None):
     gk25 = QgsCoordinateReferenceSystem(GK25)
     alue_gk25 = QgsRectangle(*alue)
     lahteeseen = QgsCoordinateTransform(gk25, lahde_crs, transform_context)
     gk25een = QgsCoordinateTransform(lahde_crs, gk25, transform_context)
     pyynto = QgsFeatureRequest().setFilterRect(lahteeseen.transformBoundingBox(alue_gk25))
+    kentta = _tunnistekentta(lahde.fields()) if tunnisteet is not None else None
     tulos = []
     for f in lahde.getFeatures(pyynto):
         if voimassa_kentta and f.fields().indexOf(voimassa_kentta) >= 0:
@@ -39,13 +57,18 @@ def _rakennukset(lahde, lahde_crs, alue, transform_context, voimassa_kentta=None
         g.transform(gk25een)
         if not g.boundingBox().intersects(alue_gk25):
             continue
-        tulos.extend(_renkaat(g))
+        osat = _renkaat(g)
+        tulos.extend(osat)
+        if tunnisteet is not None:
+            # moniosaisen kohteen osat saavat saman tunnisteen; ilman kenttää None (juokseva numero myöhemmin)
+            tunnisteet.extend([_arvo_tekstina(f[kentta]) if kentta else None] * len(osat))
     return tulos
 
 
-def rakennukset_tasosta(lahde, alue, context):
-    """Rakennukset QGIS:n polygonitasosta (mikä tahansa koordinaatisto) alueelta (EPSG:3879)."""
-    return _rakennukset(lahde, lahde.sourceCrs(), alue, context.transformContext())
+def rakennukset_tasosta(lahde, alue, context, tunnisteet=None):
+    """Rakennukset QGIS:n polygonitasosta (mikä tahansa koordinaatisto) alueelta (EPSG:3879). tunnisteet:
+    lista, johon lisätään rakennusten tunnisteet (kenttä TUNNISTEKENTAT-listasta tai None)."""
+    return _rakennukset(lahde, lahde.sourceCrs(), alue, context.transformContext(), tunnisteet=tunnisteet)
 
 
 def on_helsingissa(alue, transform_context):
@@ -57,9 +80,10 @@ def on_helsingissa(alue, transform_context):
     return x0 <= p.x() <= x1 and y0 <= p.y() <= y1
 
 
-def hae_helsinki_geojson(alue):
+def hae_helsinki_geojson(alue, tunnisteet=None):
     """Helsingin kantakartan rakennukset alueelta (EPSG:3879) samalla GeoJSON-pyynnöllä kuin Pointless
-    (karttaohjaus.helsinki_wfs_url), joten karttaohjaus saa samat renkaat kuin sovellus. Ei tila-suodatusta."""
+    (karttaohjaus.helsinki_wfs_url), joten karttaohjaus saa samat renkaat kuin sovellus. Ei tila-suodatusta.
+    tunnisteet: lista, johon lisätään rakennusten tunnisteet (WFS:n id)."""
     from qgis.core import QgsBlockingNetworkRequest
     from qgis.PyQt.QtCore import QUrl
     from qgis.PyQt.QtNetwork import QNetworkRequest
@@ -72,7 +96,7 @@ def hae_helsinki_geojson(alue):
         if pyynto.get(QNetworkRequest(QUrl(ko.helsinki_wfs_url(alue, alku))), True) != \
                 QgsBlockingNetworkRequest.ErrorCode.NoError:
             raise RuntimeError(f"Helsingin kantakartan WFS-palveluun ei saatu yhteyttä ({pyynto.errorMessage()})")
-        osat, palautettu, osumia = ko.geojson_rakennukset(bytes(pyynto.reply().content()))
+        osat, palautettu, osumia = ko.geojson_rakennukset(bytes(pyynto.reply().content()), tunnisteet)
         rakennukset += osat
         alku += palautettu
         if palautettu < ko.WFS_SIVU or (osumia is not None and alku >= osumia):

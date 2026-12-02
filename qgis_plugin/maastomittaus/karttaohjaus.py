@@ -42,9 +42,23 @@ def _rengas(karjet):
     return out if len(out) >= 2 else None
 
 
-def geojson_rakennukset(sivu):
+def _tunniste(f):
+    """GeoJSON-kohteen tunniste: ominaisuus id (Helsingin WFS: sama kuin QGIS:n WFS-tason kenttä id), muuten
+    kohteen id ilman tason nimeä, muuten None."""
+    ominaisuudet = f.get("properties") if isinstance(f.get("properties"), dict) else {}
+    for arvo in (ominaisuudet.get("id"), f.get("id")):
+        if isinstance(arvo, bool) or arvo in (None, ""):
+            continue
+        if isinstance(arvo, float) and arvo.is_integer():
+            arvo = int(arvo)
+        return str(arvo).rsplit(".", 1)[-1] if isinstance(arvo, str) else str(arvo)
+    return None
+
+
+def geojson_rakennukset(sivu, tunnisteet=None):
     """GeoJSON-sivu -> (rakennukset kantakartta.py:n muodossa, palautettuja, osumia tai None) kuten Pointlessin
-    BuildingParser: Polygon ja MultiPolygon (osa = rakennus), tilaa ei suodateta."""
+    BuildingParser: Polygon ja MultiPolygon (osa = rakennus), tilaa ei suodateta. tunnisteet: lista, johon
+    lisätään kunkin rakennuksen tunniste (_tunniste) tai None samassa järjestyksessä."""
     d = json.loads(sivu)
     if not isinstance(d, dict) or not isinstance(d.get("features"), list):
         raise ValueError("Karttapalvelun vastaus ei ollut rakennusaineistoa.")
@@ -58,6 +72,8 @@ def geojson_rakennukset(sivu):
             renkaat = [r for r in map(_rengas, osa if isinstance(osa, list) else []) if r]
             if renkaat:
                 rakennukset.append(renkaat)
+                if tunnisteet is not None:
+                    tunnisteet.append(_tunniste(f))
     osumia = d.get("numberMatched", d.get("totalFeatures"))
     return rakennukset, d.get("numberReturned", len(d["features"])), osumia if isinstance(osumia, int) else None
 

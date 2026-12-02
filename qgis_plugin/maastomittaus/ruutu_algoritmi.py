@@ -16,8 +16,10 @@ from qgis.core import (QgsFeature, QgsFeatureSink, QgsGeometry, QgsPointXY, QgsP
 
 from . import kantakartta as kk
 from . import karttaohjaus as ko
+from . import linjakentat as lk
 from . import ruututyo, ydin
-from .pilvi_algoritmi import ALS_SEINALUOKKA, PROFIILIT, _dxf_kaaret, _dxf_viivat, _m, kaari_geometria
+from .pilvi_algoritmi import (ALS_SEINALUOKKA, LISAKENTAT, LISAKENTTAOHJE, PROFIILIT, _dxf_kaaret, _dxf_viivat,
+                              _m, kaari_geometria)
 from .seinalinja_algoritmi import GK25, LUKU, TEKSTI, _cm, _kentat
 from .tyylit import aseta_tyylit
 from .vertailu_algoritmi import _gk25_alue, rajaa_pilvi
@@ -26,7 +28,7 @@ import seinat_pilvesta as sp  # noqa: E402  (lib-kansiosta, ks. ydin.py)
 
 RUUTUKENTAT = _kentat(("taso", TEKSTI), ("pituus_m", LUKU), ("seina", TEKSTI), ("korkeus_ala_m", LUKU),
                       ("korkeus_yla_m", LUKU), ("sokkeli_cm", LUKU), ("sokkeli_yla_m", LUKU), ("pinta_cm", LUKU),
-                      ("kohina_cm", LUKU), ("kallistus_cm_m", LUKU), ("katto_osuus", LUKU))
+                      ("kohina_cm", LUKU), ("kallistus_cm_m", LUKU), ("katto_osuus", LUKU), *LISAKENTAT)
 LIMITYS_M = 15.0          # ruudun reunan yli menevä seinä löytyy kokonaisena
 KATTOSOLU_M = 0.5
 KATTO_OSUUS = 0.5         # linjasta vähintään tämä osuus katon vieressä, muuten aita tai muuri
@@ -69,6 +71,22 @@ class _RuutujenMaa:
 
     def lisaa(self, i, j, maa):
         self.maat[(i, j)] = maa
+
+    def korkeus(self, p):
+        """Maanpinta paikallisessa pisteessä p tai None: pisteen ruudun maanpinta, muuten naapuriruudun
+        (linjan keskipiste voi olla enintään 2 m oman ruudun ulkopuolella)."""
+        import math
+
+        import numpy as np
+
+        x, y = float(p[0]), float(p[1])
+        i, j = math.floor((x + self.e0) / self.koko), math.floor((y + self.n0) / self.koko)
+        for di, dj in ((0, 0), (-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)):
+            maa = self.maat.get((i + di, j + dj))
+            if maa is not None:
+                base = ((i + di) * self.koko - self.e0, (j + dj) * self.koko - self.n0)
+                return float(maa.at(np.array([[x - base[0], y - base[1]]]))[0])
+        return None
 
     def at(self, xy):
         import math
@@ -136,7 +154,7 @@ class SeinatRuuduittainAlgoritmi(QgsProcessingAlgorithm):
                 "prosesseissa: 0 = koneen mukaan (ytimiä yksi vähemmän, ruutu 4 Gt muistia 6 Gt:n varan "
                 "jälkeen, enintään 4; 16 Gt:n koneessa 2), 1 = yksi kerrallaan. Jos muisti loppuu, pienennä "
                 "rinnakkaisuutta tai ruudun kokoa. Isompi ruutu on nopeampi mutta vie enemmän muistia ja "
-                "tilapäistä levytilaa.")
+                "tilapäistä levytilaa.\n\n" + LISAKENTTAOHJE)
 
     def initAlgorithm(self, config=None):  # noqa: N802
         self.addParameter(QgsProcessingParameterFile(
@@ -183,31 +201,39 @@ class SeinatRuuduittainAlgoritmi(QgsProcessingAlgorithm):
             return self._aja(parameters, context, feedback)
 
     def _kantakartta(self, parameters, context, feedback, alue):
-        """Karttaohjaus: None (pois) tai {"rakennukset": [(rakennus, laatikko)], "kulmat", "syvennykset"}.
-        Rakennukset haetaan kerran koko alueelta limityksineen; ruutu saa niistä omansa (_ruudun_ohjain)."""
-        if not self.parameterAsBoolean(parameters, self.KARTTA, context):
-            return None
-        laatikko = (alue[0] - LIMITYS_M, alue[1] - LIMITYS_M, alue[2] + LIMITYS_M, alue[3] + LIMITYS_M)
+        """(karttaohjaus, (rakennukset, tunnisteet) tai None). Karttaohjaus: None (pois) tai {"rakennukset":
+        [(rakennus, laatikko)], "kulmat", "syvennykset"}. Rakennukset haetaan kerran koko alueelta
+        limityksineen; ruutu saa niistä omansa (_ruudun_ohjain). Rakennukset myös ilman ohjausta, kun
+        rakennustaso on annettu (kantakarttavertailu, linjakentat)."""
+        ohjaus = self.parameterAsBoolean(parameters, self.KARTTA, context)
         lahde = self.parameterAsSource(parameters, self.RAKENNUKSET, context)
+        if not ohjaus and lahde is None:
+            return None, None
+        laatikko = (alue[0] - LIMITYS_M, alue[1] - LIMITYS_M, alue[2] + LIMITYS_M, alue[3] + LIMITYS_M)
+        tunnisteet = []
         try:
             if lahde is not None:
-                rakennukset, kuvaus = kk.rakennukset_tasosta(lahde, laatikko, context), "rakennustasolta"
+                rakennukset = kk.rakennukset_tasosta(lahde, laatikko, context, tunnisteet)
+                kuvaus = "rakennustasolta"
             elif kk.on_helsingissa(laatikko, context.transformContext()):
                 feedback.pushInfo("Haetaan Helsingin kantakartan rakennukset...")
-                rakennukset, kuvaus = kk.hae_helsinki_geojson(laatikko), "Helsingin WFS:stä"
+                rakennukset, kuvaus = kk.hae_helsinki_geojson(laatikko, tunnisteet), "Helsingin WFS:stä"
             else:
                 raise QgsProcessingException("Kohde ei ole Helsingissä: valitse kantakartan rakennustaso.")
         except QgsProcessingException:
             raise
         except Exception as e:
             raise QgsProcessingException(f"Kantakarttaa ei saatu: {e}")
+        if not ohjaus:
+            feedback.pushInfo(f"Kantakarttavertailu: {len(rakennukset)} rakennusta {kuvaus}.")
+            return None, (rakennukset, tunnisteet)
         if not rakennukset:
             raise QgsProcessingException("Kantakartalta ei löytynyt rakennuksia alueelta.")
         syvennykset = self.parameterAsBoolean(parameters, self.SYVENNYKSET, context)
         feedback.pushInfo(f"Karttaohjaus: {len(rakennukset)} rakennusta {kuvaus}, syvennykset "
                           f"{'säilytetään' if syvennykset else 'suljetaan'} (map_walls.py {ko.tiiviste()[:12]}).")
-        return {"rakennukset": ko.rakennusten_laatikot(rakennukset), "syvennykset": syvennykset,
-                "kulmat": self.parameterAsBoolean(parameters, self.KULMAT, context)}
+        return ({"rakennukset": ko.rakennusten_laatikot(rakennukset), "syvennykset": syvennykset,
+                 "kulmat": self.parameterAsBoolean(parameters, self.KULMAT, context)}, (rakennukset, tunnisteet))
 
     def _ruututyot(self, parameters, context, feedback, kartta=False):
         """Rinnakkaiset ruudut (ruututyo.Ruututyot) tai None = yksi kerrallaan tässä prosessissa."""
@@ -293,6 +319,7 @@ class SeinatRuuduittainAlgoritmi(QgsProcessingAlgorithm):
                     profiili = arvio
                     feedback.pushInfo(f"Laite: {profiili} ({'LAS-otsikosta' if otsikosta else 'pistetiheydestä'}).")
                 opt = sp.WallOptions.for_cloud(None, profiili)
+                self._laite = profiili
             if profiili == "als":
                 seina = luokka == ALS_SEINALUOKKA       # ilmakeilauksesta vain seinäluokka (jos on)
                 if seina.any():
@@ -346,7 +373,7 @@ class SeinatRuuduittainAlgoritmi(QgsProcessingAlgorithm):
         ruudut = ydin.ruudut(*alue, koko)
         feedback.pushInfo(f"Alue {alue[2] - alue[0]:.0f} x {alue[3] - alue[1]:.0f} m: {len(ruudut)} ruutua "
                           f"({koko:.0f} m).")
-        kartta = self._kantakartta(parameters, context, feedback, alue)
+        kartta, rakennukset = self._kantakartta(parameters, context, feedback, alue)
         if kartta is not None and profiili == "als":
             raise QgsProcessingException("Karttaohjaus tarvitsee maasta keilatun ulkojulkisivun: ei "
                                          "ilmakeilaukselle. Poista valinta Ohjaa kantakartalla.")
@@ -388,6 +415,13 @@ class SeinatRuuduittainAlgoritmi(QgsProcessingAlgorithm):
                              else ""))
         feedback.setProgress(92)
 
+        vertailu = None
+        if rakennukset is not None:
+            vertailu = lk.Kantakartta(*rakennukset, origo=(e0, n0))
+            feedback.pushInfo(lk.tilasto_teksti(lk.korjaa_etumerkit(segs, vertailu)))
+        # maa_z_m: ilmakeilauksen seinäluokasta ei saa maanpintaa
+        maa_z = (lambda p: None) if getattr(self, "_laite", profiili) == "als" else maa.korkeus   # noqa: E731
+
         crs = QgsCoordinateReferenceSystem(GK25)
         tulokset_id = {}
         seinat, tulokset_id[self.SEINAT] = self.parameterAsSink(parameters, self.SEINAT, context, RUUTUKENTAT,
@@ -403,8 +437,10 @@ class SeinatRuuduittainAlgoritmi(QgsProcessingAlgorithm):
             if "kaari" in info:
                 f = QgsFeature(RUUTUKENTAT)
                 f.setGeometry(kaari_geometria(s, e0, n0))
+                kaari = sp.arc_points(s)
                 f.setAttributes(["SEINA", round(s.length, 3), f"Seinä {k}"] + [None] * 7
-                                + [None if osuus is None else round(float(osuus[k - 1]), 2)])
+                                + [None if osuus is None else round(float(osuus[k - 1]), 2)]
+                                + lk.lisakentat(s, kaari, vertailu, maa_z(lk.keskikohta(kaari))))
                 kohde.addFeature(f, QgsFeatureSink.Flag.FastInsert)
             for a, b, mitattu, varma in ko.palat(sp, [s]):
                 f = QgsFeature(RUUTUKENTAT)
@@ -414,7 +450,8 @@ class SeinatRuuduittainAlgoritmi(QgsProcessingAlgorithm):
                                  round(float(((b - a) ** 2).sum() ** 0.5), 3), f"Seinä {k}", _m(korkeus[0]),
                                  _m(korkeus[1]), _cm(info.get("sokkeli")), _m(info.get("sokkeli_yla")),
                                  _cm(info.get("pinta")), _cm(info.get("kohina")), _cm(info.get("kallistus")),
-                                 None if osuus is None else round(float(osuus[k - 1]), 2)])
+                                 None if osuus is None else round(float(osuus[k - 1]), 2)]
+                                + lk.lisakentat(s, [a, b], vertailu, maa_z((a + b) / 2), pala=(a, b)))
                 kohde.addFeature(f, QgsFeatureSink.Flag.FastInsert)
         if poistetut is not None:
             tulokset_id[self.POISTETUT] = poistetut_id

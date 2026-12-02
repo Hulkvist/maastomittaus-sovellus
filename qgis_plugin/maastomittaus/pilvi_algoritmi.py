@@ -17,8 +17,10 @@ from qgis.core import (QgsCoordinateReferenceSystem, QgsCoordinateTransform, Qgs
 
 from . import kantakartta as kk
 from . import karttaohjaus as ko
+from . import linjakentat as lk
 from . import ydin
-from .seinalinja_algoritmi import GK25, LUKU, SEINA3DKENTAT, TEKSTI, _cm, _kentat, lisaa_seinapalat
+from .seinalinja_algoritmi import (GK25, KOKONAISLUKU, LUKU, SEINA3DKENTAT, TEKSTI, _cm, _kentat,
+                                   lisaa_seinapalat)
 from .tyylit import SEINAN_KORKEUS_M, aseta_tyylit
 from .vertailu_algoritmi import VARITYKSET, _gk25_alue, rajaa_pilvi
 
@@ -26,10 +28,22 @@ import seinat_pilvesta as sp  # noqa: E402  (lib-kansiosta, ks. ydin.py)
 
 # Seinälinjojen kentät: taso = SEINA / EPAVARMA / PAATELTY (tyyli kuten LiDAR-seinissä), korkeus_ala/yla =
 # julkisivun korkeuskerrokset maasta, sokkeli_cm = sokkelin ero julkisivuun (+ = ulompana), pinta_cm =
-# julkisivun ero linjasta, kohina_cm = pinnan hajonta, kallistus_cm_m = pinnan siirtymä ylöspäin (+ = ulos)
+# julkisivun ero linjasta, kohina_cm = pinnan hajonta, kallistus_cm_m = pinnan siirtymä ylöspäin (+ = ulos);
+# lisäkentät (kantakarttavertailu ja linjan laatu) ks. linjakentat.LISAKENTAT
+LISAKENTTATYYPIT = {"luku": LUKU, "teksti": TEKSTI, "kokonaisluku": KOKONAISLUKU}
+LISAKENTAT = tuple((nimi, LISAKENTTATYYPIT[tyyppi]) for nimi, tyyppi in lk.LISAKENTAT)
 SEINAKENTAT = _kentat(("taso", TEKSTI), ("pituus_m", LUKU), ("seina", TEKSTI), ("korkeus_ala_m", LUKU),
                       ("korkeus_yla_m", LUKU), ("sokkeli_cm", LUKU), ("sokkeli_yla_m", LUKU), ("pinta_cm", LUKU),
-                      ("kohina_cm", LUKU), ("kallistus_cm_m", LUKU))
+                      ("kohina_cm", LUKU), ("kallistus_cm_m", LUKU), *LISAKENTAT)
+# Lisäkenttien ohje (työkalujen ohjeteksteihin)
+LISAKENTTAOHJE = (
+    "Kantakarttavertailu (Ohjaa kantakartalla tai rakennustaso annettu, muuten tyhjä): kk_ero_ka/min/max_cm = linjan ero "
+    "kantakartan sivuun 25 cm välein (+ = ulompana), kk_kulma_aste, kk_peitto_pros = osuus, jolle sivu "
+    "löytyi (enintään 1 m ja 15°), kk_rakennus.\n"
+    "Linjan laatu: tuki_pros = osuus, jolta julkisivu löytyi pilvestä, pinta_max_cm = julkisivun suurin ero "
+    "linjasta, maa_z_m = maanpinta linjan keskellä; ylapinta varattu.\n"
+    "Etumerkit (sokkeli_cm, pinta_cm, kallistus_cm_m, pinta_max_cm): ulkopuoli kantakartasta; ilman "
+    "rakennuksia se arvataan linjojen muodosta ja voi olla väärin päin.")
 PROFIILIT = [("Automaattinen (LAS-otsikosta tai pistetiheydestä)", "auto"), ("iPhone", "iphone"),
              ("Stonex (reppukeilain)", "stonex"), ("Ilmakeilauksen seinäluokka (ALS, luokka 13)", "als")]
 ALS_SEINALUOKKA = 13
@@ -94,7 +108,7 @@ class SeinatPilvestaAlgoritmi(QgsProcessingAlgorithm):
                 "Seinät 3D väritettynä linjan ja pistepilven seinäpinnan erolla (luokkarajat valittavissa) ja "
                 "pistepilvi karttaan. 3D-näkymä: Näytä -> 3D-karttanäkymät. Seinälinjat voi tallentaa DXF:ksi "
                 "(layerit SEINA, EPAVARMA, PAATELTY) ja verrata kantakarttaan tai mittaukseen työkalulla "
-                "Vertaa seinälinjaa LiDARiin.")
+                "Vertaa seinälinjaa LiDARiin.\n\n" + LISAKENTTAOHJE)
 
     def initAlgorithm(self, config=None):  # noqa: N802
         self.addParameter(QgsProcessingParameterFile(
@@ -172,30 +186,41 @@ class SeinatPilvestaAlgoritmi(QgsProcessingAlgorithm):
         return QgsGeometry.fromRect(QgsRectangle(x0 - 1, y0 - 1, x1 + 1, y1 + 1))
 
     def _kantakartta(self, parameters, context, feedback, alue):
-        """Karttaohjain (karttaohjaus.ohjain) rajausalueen rakennuksista tai None, jos ohjaus on pois."""
-        if not self.parameterAsBoolean(parameters, self.KARTTA, context):
-            return None
+        """(karttaohjain tai None, (rakennukset, tunnisteet) tai None): ohjain (karttaohjaus.ohjain)
+        rajausalueen rakennuksista, kun Ohjaa kantakartalla on valittu; rakennukset kantakarttavertailuun
+        (linjakentat), kun ohjaus on valittu tai rakennustaso on annettu."""
+        kartta = self.parameterAsBoolean(parameters, self.KARTTA, context)
+        lahde = self.parameterAsSource(parameters, self.RAKENNUKSET, context)
+        if not kartta and lahde is None:
+            return None, None
         r = alue.boundingBox()
         laatikko = (r.xMinimum(), r.yMinimum(), r.xMaximum(), r.yMaximum())
-        lahde = self.parameterAsSource(parameters, self.RAKENNUKSET, context)
+        tunnisteet = []
         try:
             if lahde is not None:
-                rakennukset, kuvaus = kk.rakennukset_tasosta(lahde, laatikko, context), "rakennustasolta"
+                rakennukset = kk.rakennukset_tasosta(lahde, laatikko, context, tunnisteet)
+                kuvaus = "rakennustasolta"
             elif kk.on_helsingissa(laatikko, context.transformContext()):
                 feedback.pushInfo("Haetaan Helsingin kantakartan rakennukset...")
-                rakennukset, kuvaus = kk.hae_helsinki_geojson(laatikko), "Helsingin WFS:stä"
+                rakennukset, kuvaus = kk.hae_helsinki_geojson(laatikko, tunnisteet), "Helsingin WFS:stä"
             else:
                 raise QgsProcessingException("Kohde ei ole Helsingissä: valitse kantakartan rakennustaso.")
-            ohjain = ko.ohjain(rakennukset, laatikko, kulmat=self.parameterAsBoolean(parameters, self.KULMAT, context),
-                               syvennykset=self.parameterAsBoolean(parameters, self.SYVENNYKSET, context))
+            ohjain = None
+            if kartta:
+                ohjain = ko.ohjain(rakennukset, laatikko,
+                                   kulmat=self.parameterAsBoolean(parameters, self.KULMAT, context),
+                                   syvennykset=self.parameterAsBoolean(parameters, self.SYVENNYKSET, context))
         except QgsProcessingException:
             raise
         except Exception as e:
             raise QgsProcessingException(f"Kantakarttaa ei saatu: {e}")
-        feedback.pushInfo(f"Karttaohjaus: {len(rakennukset)} rakennusta {kuvaus}, syvennykset "
-                          f"{'säilytetään' if 'keepRecesses' in ohjain else 'suljetaan'} "
-                          f"(map_walls.py {ko.tiiviste()[:12]}).")
-        return ohjain
+        if ohjain is not None:
+            feedback.pushInfo(f"Karttaohjaus: {len(rakennukset)} rakennusta {kuvaus}, syvennykset "
+                              f"{'säilytetään' if 'keepRecesses' in ohjain else 'suljetaan'} "
+                              f"(map_walls.py {ko.tiiviste()[:12]}).")
+        else:
+            feedback.pushInfo(f"Kantakarttavertailu: {len(rakennukset)} rakennusta {kuvaus}.")
+        return ohjain, (rakennukset, tunnisteet)
 
     def _lue(self, polku, alue, koord, context, feedback, tarkka=False):
         """Pistepilvi alueelta: (paikalliset float32-koordinaatit n x 3, tarkka: float64, siirto (e0, n0, 0)
@@ -238,7 +263,7 @@ class SeinatPilvestaAlgoritmi(QgsProcessingAlgorithm):
             raise QgsProcessingException(f"Pistepilven koordinaatisto EPSG:{koord['epsg']} ei ole QGIS:n tuntema.")
         feedback.pushInfo(f"Pistepilven koordinaatisto: {koord['selitys']}.")
         alue = self._alue(parameters, context, feedback, polku, koord)
-        ohjain = self._kantakartta(parameters, context, feedback, alue)
+        ohjain, rakennukset = self._kantakartta(parameters, context, feedback, alue)
         xyz, origo, luokka = self._lue(polku, alue, koord, context, feedback, tarkka=ohjain is not None)
         if xyz is None or feedback.isCanceled():
             return {}
@@ -267,13 +292,15 @@ class SeinatPilvestaAlgoritmi(QgsProcessingAlgorithm):
         feedback.setProgress(10)
         feedback.pushInfo("Tunnistetaan seinät (iso pilvi: muutama minuutti)...")
         alku = time.time()
-        if ohjain is None:
-            segs = sp.extract_walls(xyz, opt)
-        else:
-            try:
-                segs = ko.seinat(sp, xyz, opt, ohjain, origo)
-            except ValueError as e:   # ALS, sisätila tai kartta ei osu pilveen
-                raise QgsProcessingException(str(e))
+        with lk.kirjaa_ulkopuoli(sp) as kirjaus:      # moottorin ulkopuoli talteen etumerkkien korjausta varten
+            if ohjain is None:
+                segs = sp.extract_walls(xyz, opt)
+            else:
+                try:
+                    segs = ko.seinat(sp, xyz, opt, ohjain, origo)
+                except ValueError as e:   # ALS, sisätila tai kartta ei osu pilveen
+                    raise QgsProcessingException(str(e))
+            kirjaus.merkitse(segs)
         if feedback.isCanceled():
             return {}
         feedback.pushInfo(f"{len(segs)} seinälinjaa, yhteensä {sum(s.length for s in segs):.1f} m "
@@ -292,16 +319,26 @@ class SeinatPilvestaAlgoritmi(QgsProcessingAlgorithm):
         else:
             feedback.pushInfo("Tarkistetaan julkisivu linjojen kohdalta 25 cm välein...")
             alku = time.time()
-            tarkistus = sp.facade_check(xyz, segs, opt)
+            tarkistus = lk.julkisivun_tarkistus(sp, xyz, segs, opt)
             feedback.pushInfo(_yhteenveto(segs, tarkistus) + f" ({time.time() - alku:.0f} s)")
         if feedback.isCanceled():
             return {}
         feedback.setProgress(80)
-        # Maanpinta Seinät 3D:tä ja DXF:ää varten otoksesta (koko pilven läpikäynti seinittäin olisi hidas)
-        maa = sp.Ground(xyz[::max(1, len(xyz) // 3_000_000)], opt.ground_cell)
+        # Maanpinta Seinät 3D:tä, DXF:ää ja maa_z_m:ää varten otoksesta (koko pilven läpikäynti seinittäin olisi
+        # hidas). Otos pisteiden paikasta (ground_sample) kuten ruuduittain: joka k:s piste muutti maata ajosta
+        # toiseen (pilven järjestys vaihtelee), Postipuistossa maa_z_m:ää enimmillään 1,3 m.
+        maa = sp.Ground(sp.ground_sample(xyz, 3_000_000), opt.ground_cell)
 
         crs = QgsCoordinateReferenceSystem(GK25)
         e0, n0 = float(origo[0]), float(origo[1])
+        kartta = None
+        if rakennukset is not None:
+            kartta = lk.Kantakartta(*rakennukset, origo=(e0, n0))
+            feedback.pushInfo(lk.tilasto_teksti(lk.korjaa_etumerkit(segs, kartta)))
+            if not als:
+                tarkistus = [s.info.get(lk.JULKISIVU, r) for s, r in zip(segs, tarkistus)]
+        # maa_z_m: ilmakeilauksen seinäluokasta ei saa maanpintaa
+        maa_z = (lambda p: None) if als else (lambda p: _maanpinta(maa, p))   # noqa: E731
         tulokset_id = {}
         seinat, tulokset_id[self.SEINAT] = self.parameterAsSink(parameters, self.SEINAT, context, SEINAKENTAT,
                                                                 Qgis.WkbType.CompoundCurve, crs)
@@ -309,9 +346,11 @@ class SeinatPilvestaAlgoritmi(QgsProcessingAlgorithm):
             info = s.info or {}
             korkeus = info.get("korkeus") or (None, None)
             if "kaari" in info:
+                kaari = sp.arc_points(s)
                 f = QgsFeature(SEINAKENTAT)
                 f.setGeometry(kaari_geometria(s, e0, n0))
-                f.setAttributes(["SEINA", round(s.length, 3), f"Seinä {k}"] + [None] * 7)
+                f.setAttributes(["SEINA", round(s.length, 3), f"Seinä {k}"] + [None] * 7
+                                + lk.lisakentat(s, kaari, kartta, maa_z(lk.keskikohta(kaari))))
                 seinat.addFeature(f, QgsFeatureSink.Flag.FastInsert)
             for a, b, mitattu, varma in ko.palat(sp, [s]):
                 taso = ko.taso(mitattu, varma)
@@ -321,7 +360,8 @@ class SeinatPilvestaAlgoritmi(QgsProcessingAlgorithm):
                 f.setAttributes([taso, round(float(((b - a) ** 2).sum() ** 0.5), 3), f"Seinä {k}",
                                  _m(korkeus[0]), _m(korkeus[1]), _cm(info.get("sokkeli")),
                                  _m(info.get("sokkeli_yla")), _cm(info.get("pinta")), _cm(info.get("kohina")),
-                                 _cm(info.get("kallistus"))])
+                                 _cm(info.get("kallistus"))]
+                                + lk.lisakentat(s, [a, b], kartta, maa_z((a + b) / 2), pala=(a, b)))
                 seinat.addFeature(f, QgsFeatureSink.Flag.FastInsert)
 
         seinat3d, seinat3d_id = self.parameterAsSink(parameters, self.SEINAT_3D, context, SEINA3DKENTAT,

@@ -20,16 +20,29 @@ VARA_GT = 6.0             # QGIS ja ruutua lukeva pääprosessi
 ENINTAAN = 4
 
 
-def _karttaohjaus():
-    """karttaohjaus.py lisäosan pakettina tai, aliprosessissa ja testeissä, tämän tiedoston vierestä."""
+REUNAVARA_M = 2.0        # seinat_pilvesta.tile_core: linja kuuluu ruudulle, kun keskipiste on enintään näin ulkona
+
+
+def _moduuli(nimi):
+    """Lisäosan moduuli (karttaohjaus, linjakentat) pakettina tai, aliprosessissa ja testeissä, tämän
+    tiedoston vierestä."""
+    import importlib
     try:
-        from . import karttaohjaus
+        return importlib.import_module(f".{nimi}", __package__) if __package__ else _vierelta(nimi)
     except ImportError:
-        kansio = os.path.dirname(os.path.abspath(__file__))
-        if kansio not in sys.path:
-            sys.path.insert(0, kansio)
-        import karttaohjaus
-    return karttaohjaus
+        return _vierelta(nimi)
+
+
+def _vierelta(nimi):
+    import importlib
+    kansio = os.path.dirname(os.path.abspath(__file__))
+    if kansio not in sys.path:
+        sys.path.insert(0, kansio)
+    return importlib.import_module(nimi)
+
+
+def _karttaohjaus():
+    return _moduuli("karttaohjaus")
 
 
 def aja(xyz, opt, base, koko, kartta=None):
@@ -38,19 +51,29 @@ def aja(xyz, opt, base, koko, kartta=None):
     kartta: None tai {"ohjain": karttaohjaus.ohjain(...), "origo": (e, n)}: seinät haetaan kantakartan
     ohjaamina (karttaohjaus.seinat) kuten työkalussa Seinälinjat pistepilvestä. origo on ruudun paikallisten
     koordinaattien origo kartan koordinaatistossa. Jos kartta ei osu ruudun pisteisiin, ruudusta ei tule
-    linjoja ja syy on tuloksen kentässä "huom"."""
+    linjoja ja syy on tuloksen kentässä "huom".
+    Ruudulle jääville linjoille tehdään julkisivun tarkistus (linjakentat.julkisivun_tarkistus; ei
+    ilmakeilaukselle), ja moottorin ulkopuoli kirjataan etumerkkien korjausta varten (linjakentat)."""
     import numpy as np
     import seinat_pilvesta as sp
 
+    lk = _moduuli("linjakentat")
     t0 = time.time()
     huom = None
-    if kartta is None:
-        segs = sp.extract_walls(xyz, opt)
-    else:
-        try:
-            segs = _karttaohjaus().seinat(sp, xyz, opt, kartta["ohjain"], kartta["origo"])
-        except ValueError as e:
-            segs, huom = [], str(e)
+    with lk.kirjaa_ulkopuoli(sp) as kirjaus:
+        if kartta is None:
+            segs = sp.extract_walls(xyz, opt)
+        else:
+            try:
+                segs = _karttaohjaus().seinat(sp, xyz, opt, kartta["ohjain"], kartta["origo"])
+            except ValueError as e:
+                segs, huom = [], str(e)
+        kirjaus.merkitse(segs)
+    if segs and opt.profile != "als":
+        keski = [(s.p0[:2] + s.p1[:2]) / 2 for s in segs]
+        ruudulle = [s for s, m in zip(segs, keski) if min(m[0], m[1], koko - m[0], koko - m[1]) > -REUNAVARA_M]
+        if ruudulle:
+            lk.julkisivun_tarkistus(sp, xyz, ruudulle, opt)
     linjat = sp.tile_core(segs, base, koko)
     siirto = np.asarray(base, float)[:2]
     for s, _ in linjat:                    # tile_core siirtää päät ja pisteet, ei karttasovittimen osia
